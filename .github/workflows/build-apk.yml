@@ -1,0 +1,568 @@
+name: Build Auto-Print ESC APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Generate Android project & build APK
+        run: |
+          mkdir -p app/src/main/java/com/twoinstant/autoprintesc
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "AndroidForgePrint"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.5.0' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.twoinstant.autoprintesc'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.twoinstant.autoprintesc"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.13.1'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+
+              <uses-permission android:name="android.permission.BLUETOOTH" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="ESC AutoPrint"
+                  android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:excludeFromRecents="true"
+                      android:launchMode="singleTop">
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="file" />
+                          <data android:scheme="content" />
+                          <data android:mimeType="text/plain" />
+                      </intent-filter>
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="text/plain" />
+                      </intent-filter>
+                  </activity>
+
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/twoinstant/autoprintesc/MainActivity.kt
+          package com.twoinstant.autoprintesc
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.app.PendingIntent
+          import android.bluetooth.BluetoothAdapter
+          import android.bluetooth.BluetoothDevice
+          import android.bluetooth.BluetoothManager
+          import android.content.*
+          import android.content.pm.PackageManager
+          import android.hardware.usb.*
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import java.nio.charset.Charset
+          import java.util.UUID
+
+          class MainActivity : AppCompatActivity() {
+
+              companion object {
+                  private const val PREFS_NAME = "esc_autoprint_prefs"
+                  private const val KEY_MODE = "printer_mode"
+                  private const val KEY_BT_MAC = "bt_mac"
+                  private const val KEY_DRAWER_KICK = "drawer_kick"
+                  private const val KEY_DRAWER_PIN = "drawer_pin"
+                  private const val KEY_AUTO_CUT = "auto_cut"
+                  private const val ACTION_USB_PERMISSION = "com.twoinstant.autoprintesc.USB_PERMISSION"
+                  private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+              }
+
+              private lateinit var prefs: SharedPreferences
+              private var pendingAutoPrintText: String? = null
+
+              private val usbReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent) {
+                      if (ACTION_USB_PERMISSION == intent.action) {
+                          synchronized(this) {
+                              val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                              val text = pendingAutoPrintText
+                              if (granted && text != null) {
+                                  pendingAutoPrintText = null
+                                  executePrintAndClose(text)
+                              } else if (text != null) {
+                                  Toast.makeText(context, "USB Permission denied", Toast.LENGTH_SHORT).show()
+                                  finishAndRemoveTask()
+                              }
+                          }
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+
+                  val filter = IntentFilter(ACTION_USB_PERMISSION)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      registerReceiver(usbReceiver, filter, RECEIVER_NOT_EXPORTED)
+                  } else {
+                      registerReceiver(usbReceiver, filter)
+                  }
+
+                  val incomingText = extractIncomingText(intent)
+                  if (!incomingText.isNullOrBlank()) {
+                      executePrintAndClose(incomingText)
+                  } else {
+                      buildSetupUi()
+                  }
+              }
+
+              override fun onDestroy() {
+                  try {
+                      unregisterReceiver(usbReceiver)
+                  } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+
+              private fun extractIncomingText(intent: Intent?): String? {
+                  if (intent == null) return null
+                  val action = intent.action
+                  if (action == Intent.ACTION_VIEW) {
+                      val uri: Uri? = intent.data
+                      if (uri != null) return readTextFromUri(uri)
+                  } else if (action == Intent.ACTION_SEND) {
+                      val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                      if (!sharedText.isNullOrBlank()) return sharedText
+                      val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                      }
+                      if (uri != null) return readTextFromUri(uri)
+                  }
+                  return null
+              }
+
+              private fun readTextFromUri(uri: Uri): String? {
+                  return try {
+                      contentResolver.openInputStream(uri)?.use { inputStream ->
+                          BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8)).readText()
+                      }
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+
+              private fun buildEscPosPayload(receiptText: String): ByteArray {
+                  val out = ArrayList<Byte>()
+                  out.addAll(listOf(0x1B, 0x40))
+
+                  if (prefs.getBoolean(KEY_DRAWER_KICK, true)) {
+                      val pin = prefs.getInt(KEY_DRAWER_PIN, 0).toByte()
+                      out.addAll(listOf(0x1B, 0x70, pin, 0x19, 0x78.toByte()))
+                  }
+
+                  val cleanText = receiptText.replace("\r\n", "\n")
+                  val textBytes = cleanText.toByteArray(Charset.forName("GBK"))
+                  for (b in textBytes) out.add(b)
+
+                  out.addAll(listOf(0x0A, 0x0A, 0x0A, 0x0A))
+
+                  if (prefs.getBoolean(KEY_AUTO_CUT, false)) {
+                      out.addAll(listOf(0x1D, 0x56, 0x42, 0x00))
+                  }
+
+                  return out.toByteArray()
+              }
+
+              private fun executePrintAndClose(receiptText: String) {
+                  val mode = prefs.getString(KEY_MODE, "USB") ?: "USB"
+                  val payload = buildEscPosPayload(receiptText)
+
+                  if (mode == "USB") {
+                      val usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
+                      val printer = findUsbPrinter(usbManager)
+                      if (printer == null) {
+                          Toast.makeText(this, "No USB 58mm Printer found", Toast.LENGTH_SHORT).show()
+                          closeAppQuietly()
+                          return
+                      }
+                      if (!usbManager.hasPermission(printer)) {
+                          pendingAutoPrintText = receiptText
+                          val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+                          val pi = PendingIntent.getBroadcast(this, 0, Intent(ACTION_USB_PERMISSION), flags)
+                          usbManager.requestPermission(printer, pi)
+                          return
+                      }
+                      Thread {
+                          val ok = sendBytesUsb(usbManager, printer, payload)
+                          runOnUiThread {
+                              if (!ok) Toast.makeText(this, "USB Print failed", Toast.LENGTH_SHORT).show()
+                              closeAppQuietly()
+                          }
+                      }.start()
+                  } else {
+                      Thread {
+                          val ok = sendBytesBluetooth(payload)
+                          runOnUiThread {
+                              if (!ok) Toast.makeText(this, "BT Print failed", Toast.LENGTH_SHORT).show()
+                              closeAppQuietly()
+                          }
+                      }.start()
+                  }
+              }
+
+              private fun closeAppQuietly() {
+                  Handler(Looper.getMainLooper()).postDelayed({
+                      finishAndRemoveTask()
+                  }, 250)
+              }
+
+              private fun findUsbPrinter(usbManager: UsbManager): UsbDevice? {
+                  for (device in usbManager.deviceList.values) {
+                      if (device.deviceClass == UsbConstants.USB_CLASS_PRINTER) return device
+                      for (i in 0 until device.interfaceCount) {
+                          if (device.getInterface(i).interfaceClass == UsbConstants.USB_CLASS_PRINTER) {
+                              return device
+                          }
+                      }
+                  }
+                  return usbManager.deviceList.values.firstOrNull()
+              }
+
+              private fun sendBytesUsb(usbManager: UsbManager, device: UsbDevice, data: ByteArray): Boolean {
+                  return try {
+                      var targetInterface: UsbInterface? = null
+                      var outEndpoint: UsbEndpoint? = null
+
+                      for (i in 0 until device.interfaceCount) {
+                          val intf = device.getInterface(i)
+                          for (j in 0 until intf.endpointCount) {
+                              val ep = intf.getEndpoint(j)
+                              if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK && ep.direction == UsbConstants.USB_DIR_OUT) {
+                                  targetInterface = intf
+                                  outEndpoint = ep
+                                  break
+                              }
+                          }
+                          if (outEndpoint != null) break
+                      }
+
+                      if (targetInterface == null || outEndpoint == null) return false
+                      val connection = usbManager.openDevice(device) ?: return false
+                      connection.claimInterface(targetInterface, true)
+
+                      var offset = 0
+                      val chunkSize = 1024
+                      while (offset < data.size) {
+                          val len = minOf(chunkSize, data.size - offset)
+                          val chunk = data.copyOfRange(offset, offset + len)
+                          val sent = connection.bulkTransfer(outEndpoint, chunk, len, 3000)
+                          if (sent < 0) break
+                          offset += len
+                      }
+
+                      connection.releaseInterface(targetInterface)
+                      connection.close()
+                      true
+                  } catch (e: Exception) {
+                      false
+                  }
+              }
+
+              @SuppressLint("MissingPermission")
+              private fun sendBytesBluetooth(data: ByteArray): Boolean {
+                  return try {
+                      val mac = prefs.getString(KEY_BT_MAC, "") ?: ""
+                      if (mac.isBlank()) return false
+                      val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+                      val adapter: BluetoothAdapter = btManager.adapter ?: return false
+                      val device: BluetoothDevice = adapter.getRemoteDevice(mac)
+                      val socket = device.createRfcommSocketToServiceRecord(SPP_UUID)
+                      adapter.cancelDiscovery()
+                      socket.connect()
+                      socket.outputStream.write(data)
+                      socket.outputStream.flush()
+                      Thread.sleep(300)
+                      socket.close()
+                      true
+                  } catch (e: Exception) {
+                      false
+                  }
+              }
+
+              @SuppressLint("MissingPermission")
+              private fun buildSetupUi() {
+                  requestBtPermissionsIfNeeded()
+
+                  val root = ScrollView(this)
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 48, 48, 48)
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "ESC AutoPrint + Drawer Helper"
+                      textSize = 22f
+                      setPadding(0, 0, 0, 24)
+                  }
+
+                  val info = TextView(this).apply {
+                      text = "Set this app as Always handler when opening .txt receipts from POS. It will print, kick cash drawer (ESC p), and close automatically."
+                      textSize = 14f
+                      setPadding(0, 0, 0, 32)
+                  }
+
+                  val modeGroup = RadioGroup(this)
+                  val rbUsb = RadioButton(this).apply { text = "USB 58mm Thermal Printer"; id = 101 }
+                  val rbBt = RadioButton(this).apply { text = "Bluetooth 58mm Thermal Printer"; id = 102 }
+                  modeGroup.addView(rbUsb)
+                  modeGroup.addView(rbBt)
+                  if (prefs.getString(KEY_MODE, "USB") == "BT") rbBt.isChecked = true else rbUsb.isChecked = true
+
+                  val btMacInput = EditText(this).apply {
+                      hint = "Bluetooth Printer MAC (e.g. 66:32:A1:B2:C3:D4)"
+                      setText(prefs.getString(KEY_BT_MAC, ""))
+                  }
+
+                  val pickBtBtn = Button(this).apply {
+                      text = "Select Paired Bluetooth Printer"
+                      setOnClickListener {
+                          try {
+                              val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+                              val paired = btManager.adapter?.bondedDevices?.toList() ?: emptyList()
+                              if (paired.isEmpty()) {
+                                  Toast.makeText(this@MainActivity, "No paired Bluetooth devices", Toast.LENGTH_SHORT).show()
+                                  return@setOnClickListener
+                              }
+                              val names = paired.map { "${it.name} (${it.address})" }.toTypedArray()
+                              android.app.AlertDialog.Builder(this@MainActivity)
+                                  .setTitle("Paired Printers")
+                                  .setItems(names) { _, which ->
+                                      btMacInput.setText(paired[which].address)
+                                      rbBt.isChecked = true
+                                  }
+                                  .show()
+                          } catch (e: Exception) {
+                              Toast.makeText(this@MainActivity, "Grant Bluetooth permission first", Toast.LENGTH_SHORT).show()
+                          }
+                      }
+                  }
+
+                  val cbDrawer = CheckBox(this).apply {
+                      text = "Auto Cash Drawer Kick (ESC p) on every print"
+                      isChecked = prefs.getBoolean(KEY_DRAWER_KICK, true)
+                  }
+
+                  val cbPin1 = CheckBox(this).apply {
+                      text = "Use Drawer Pin 1 instead of Pin 0"
+                      isChecked = prefs.getInt(KEY_DRAWER_PIN, 0) == 1
+                  }
+
+                  val cbCut = CheckBox(this).apply {
+                      text = "Send Auto-Cut Command (GS V)"
+                      isChecked = prefs.getBoolean(KEY_AUTO_CUT, false)
+                  }
+
+                  val saveBtn = Button(this).apply {
+                      text = "SAVE SETTINGS"
+                      setOnClickListener {
+                          prefs.edit()
+                              .putString(KEY_MODE, if (rbBt.isChecked) "BT" else "USB")
+                              .putString(KEY_BT_MAC, btMacInput.text.toString().trim())
+                              .putBoolean(KEY_DRAWER_KICK, cbDrawer.isChecked)
+                              .putInt(KEY_DRAWER_PIN, if (cbPin1.isChecked) 1 else 0)
+                              .putBoolean(KEY_AUTO_CUT, cbCut.isChecked)
+                              .apply()
+                          Toast.makeText(this@MainActivity, "Settings Saved!", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+
+                  val testBtn = Button(this).apply {
+                      text = "TEST PRINT + KICK DRAWER"
+                      setOnClickListener {
+                          saveBtn.performClick()
+                          val sample = """
+                              ================================
+                                     ESC AUTOPRINT TEST
+                              ================================
+                              32-Column 58mm Thermal Ready
+                              ESC Cash Drawer Kick: ACTIVE
+                              --------------------------------
+                              ITEM 1                    100.00
+                              TOTAL                     100.00
+                              ================================
+                          """.trimIndent()
+                          val payload = buildEscPosPayload(sample)
+                          val mode = prefs.getString(KEY_MODE, "USB") ?: "USB"
+                          if (mode == "USB") {
+                              val usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
+                              val printer = findUsbPrinter(usbManager)
+                              if (printer == null) {
+                                  Toast.makeText(this@MainActivity, "No USB printer connected", Toast.LENGTH_SHORT).show()
+                              } else if (!usbManager.hasPermission(printer)) {
+                                  val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+                                  val pi = PendingIntent.getBroadcast(this@MainActivity, 0, Intent(ACTION_USB_PERMISSION), flags)
+                                  usbManager.requestPermission(printer, pi)
+                              } else {
+                                  Thread {
+                                      val ok = sendBytesUsb(usbManager, printer, payload)
+                                      runOnUiThread {
+                                          Toast.makeText(this@MainActivity, if (ok) "Test Sent!" else "USB Error", Toast.LENGTH_SHORT).show()
+                                      }
+                                  }.start()
+                              }
+                          } else {
+                              Thread {
+                                  val ok = sendBytesBluetooth(payload)
+                                  runOnUiThread {
+                                      Toast.makeText(this@MainActivity, if (ok) "BT Test Sent!" else "BT Error", Toast.LENGTH_SHORT).show()
+                                  }
+                              }.start()
+                          }
+                      }
+                  }
+
+                  layout.addView(title)
+                  layout.addView(info)
+                  layout.addView(modeGroup)
+                  layout.addView(btMacInput)
+                  layout.addView(pickBtBtn)
+                  layout.addView(cbDrawer)
+                  layout.addView(cbPin1)
+                  layout.addView(cbCut)
+                  layout.addView(saveBtn)
+                  layout.addView(testBtn)
+
+                  root.addView(layout)
+                  setContentView(root)
+              }
+
+              private fun requestBtPermissionsIfNeeded() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      val perms = arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+                      if (perms.any { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }) {
+                          ActivityCompat.requestPermissions(this, perms, 200)
+                      }
+                  }
+              }
+          }
+          EOF
+
+          gradle wrapper --gradle-version 8.7
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RawBT-AutoPrint-ESC-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
